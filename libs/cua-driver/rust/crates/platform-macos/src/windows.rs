@@ -219,22 +219,133 @@ pub fn window_bounds_by_id(window_id: u32) -> Option<WindowBounds> {
         .map(|w| w.bounds)
 }
 
-/// Select the best window_id for a pid.
+/// Select the best `window_id` for a `pid`.
+///
+/// Enumerates the pid's windows and delegates the choice to [`pick_main_window`].
 pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
-    let windows = all_windows();
-    let pid_windows: Vec<&WindowInfo> = windows.iter().filter(|w| w.pid == pid).collect();
+    let pid_windows: Vec<WindowInfo> = all_windows().into_iter().filter(|w| w.pid == pid).collect();
     if pid_windows.is_empty() {
         anyhow::bail!("pid {pid} has no windows");
     }
-    let mut on_screen: Vec<&&WindowInfo> = pid_windows.iter().filter(|w| w.is_on_screen).collect();
-    if !on_screen.is_empty() {
-        on_screen.sort_by(|a, b| b.z_index.cmp(&a.z_index));
-        return Ok(on_screen[0].window_id);
+    pick_main_window(&pid_windows)
+        .ok_or_else(|| anyhow::anyhow!("pid {pid} has no selectable window"))
+}
+
+/// Choose the best "main" window from an already pid-filtered set.
+///
+/// `kCGWindowIsOnscreen` is unreliable for multi-window apps: Safari (and other
+/// AppKit apps) keep several layer-0 windows alive — full-width toolbar slivers,
+/// off-screen helper surfaces — and flag them `is_on_screen: true`. When the app
+/// is backgrounded its windows can even report collapsed bounds at negative
+/// origins while still claiming to be on-screen. Taking the on-screen z-index top
+/// blindly (the previous behavior) therefore captured a toolbar sliver or helper
+/// window instead of the real content window (see issue #1489).
+///
+/// The choice now degrades gracefully:
+/// 1. on-screen **and** substantial, frontmost (highest `z_index`),
+/// 2. substantial — ignore the unreliable flag — frontmost,
+/// 3. on-screen, frontmost (the previous behavior),
+/// 4. largest by area (the previous final fallback).
+///
+/// Kept a pure function of the window list so it can be unit-tested without a
+/// live WindowServer.
+pub fn pick_main_window(windows: &[WindowInfo]) -> Option<u32> {
+    // A real UI surface has both dimensions above this. Drops toolbar/scrollbar
+    // slivers (e.g. 1470x33) and tiny helper windows that CGWindowList still
+    // reports as layer-0 and sometimes flags on-screen.
+    fn substantial(w: &WindowInfo) -> bool {
+        const MIN_DIM: f64 = 100.0;
+        w.bounds.width >= MIN_DIM && w.bounds.height >= MIN_DIM
     }
-    let largest = pid_windows.iter().max_by(|a, b| {
-        let area_a = a.bounds.width * a.bounds.height;
-        let area_b = b.bounds.width * b.bounds.height;
-        area_a.partial_cmp(&area_b).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    Ok(largest.unwrap().window_id)
+
+    // Frontmost (highest z_index) window matching `pred`.
+    fn frontmost(windows: &[WindowInfo], pred: impl Fn(&WindowInfo) -> bool) -> Option<u32> {
+        windows
+            .iter()
+            .filter(|&w| pred(w))
+            .max_by_key(|w| w.z_index)
+            .map(|w| w.window_id)
+    }
+
+    frontmost(windows, |w| w.is_on_screen && substantial(w))
+        .or_else(|| frontmost(windows, substantial))
+        .or_else(|| frontmost(windows, |w| w.is_on_screen))
+        .or_else(|| {
+            windows
+                .iter()
+                .max_by(|a, b| {
+                    let area_a = a.bounds.width * a.bounds.height;
+                    let area_b = b.bounds.width * b.bounds.height;
+                    area_a.partial_cmp(&area_b).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|w| w.window_id)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(id: u32, w: f64, h: f64, x: f64, y: f64, on_screen: bool, z: usize) -> WindowInfo {
+        WindowInfo {
+            window_id: id,
+            pid: 1,
+            app_name: "Test".into(),
+            title: String::new(),
+            bounds: WindowBounds { x, y, width: w, height: h },
+            layer: 0,
+            z_index: z,
+            is_on_screen: on_screen,
+            on_current_space: None,
+            space_ids: None,
+        }
+    }
+
+    #[test]
+    fn skips_toolbar_sliver_for_content_window() {
+        // Regression for #1489: a full-width toolbar sliver is flagged on-screen
+        // with a higher z_index than the real content window. The old logic
+        // returned the z-index top (the sliver); we must return the content.
+        let ws = vec![
+            win(1, 1280.0, 860.0, 80.0, 60.0, true, 10), // content
+            win(2, 1470.0, 33.0, 0.0, 0.0, true, 20),    // toolbar sliver, higher z
+        ];
+        assert_eq!(pick_main_window(&ws), Some(1));
+    }
+
+    #[test]
+    fn picks_content_among_degenerate_backgrounded_windows() {
+        // Observed driving a backgrounded Safari: every layer-0 window reports
+        // collapsed bounds at a negative origin and is_on_screen:true. Skip the
+        // sliver, then take the frontmost substantial window (the content) — not
+        // the higher-z sliver, not the lower-z helper.
+        let ws = vec![
+            win(347, 163.0, 152.0, -263.0, 575.0, true, 80), // content, backgrounded
+            win(805, 162.0, 142.0, -258.0, 486.0, true, 13), // helper
+            win(95, 1470.0, 33.0, 0.0, 0.0, true, 90),       // sliver, highest z
+        ];
+        assert_eq!(pick_main_window(&ws), Some(347));
+    }
+
+    #[test]
+    fn falls_back_to_largest_when_only_slivers() {
+        // No substantial window and none truly on-screen: fall back to the
+        // largest by area (the previous final behavior).
+        let ws = vec![
+            win(1, 300.0, 20.0, 0.0, 0.0, false, 5),
+            win(2, 100.0, 10.0, 0.0, 0.0, false, 6),
+        ];
+        assert_eq!(pick_main_window(&ws), Some(1));
+    }
+
+    #[test]
+    fn single_normal_window_is_selected() {
+        let ws = vec![win(42, 800.0, 600.0, 0.0, 0.0, true, 1)];
+        assert_eq!(pick_main_window(&ws), Some(42));
+    }
+
+    #[test]
+    fn empty_set_is_none() {
+        assert_eq!(pick_main_window(&[]), None);
+    }
 }
